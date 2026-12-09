@@ -311,12 +311,16 @@ fi
 # Step 3: Authenticate skopeo via temporary authfile
 AUTH_FILE="$(mktemp)"
 chmod 600 "$AUTH_FILE"
+printf '{}\n' > "$AUTH_FILE"
 trap 'rm -f "$AUTH_FILE"' EXIT
 
 echo "Logging in to Aliyun ACR (${ALIYUN_REGISTRY})..."
-skopeo login --authfile "$AUTH_FILE" \
+if ! skopeo login --authfile "$AUTH_FILE" \
   --username "$ALIYUN_REGISTRY_USER" \
-  --password-stdin "$ALIYUN_REGISTRY" <<< "$ALIYUN_REGISTRY_PASSWORD"
+  --password-stdin "$ALIYUN_REGISTRY" <<< "$ALIYUN_REGISTRY_PASSWORD"; then
+  echo "::error::Failed to login to Aliyun ACR (${ALIYUN_REGISTRY})"
+  exit 1
+fi
 
 if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
   echo "Logging in to Docker Hub (authenticated pull quota)..."
