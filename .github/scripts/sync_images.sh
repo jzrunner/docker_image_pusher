@@ -2,12 +2,15 @@
 set -uo pipefail
 
 # ==============================================================================
-# Incremental Docker image sync to Aliyun ACR via skopeo
+# Incremental Docker image sync to Aliyun ACR via skopeo (+ docker fallback)
 # - 100% compatible with tech-shrimp/docker_image_pusher images.txt syntax
 #   (supports comments, --platform=os/arch[/variant], @sha256:..., duplicate
 #    image names across namespaces -> <namespace>_<name>:<tag>)
 # - Pinned version tags: check Aliyun ACR first, skip if present (0 upstream hits)
-# - Floating tags: compare upstream vs Aliyun ACR digest/layers, copy only on diff
+# - Floating tags: zero-quota Docker Hub HEAD digest + cached state comparison,
+#   falling back to skopeo inspect when cache is cold
+# - Automatic docker pull/push fallback for images whose chunked/OCI upload is
+#   rejected by Aliyun ACR (e.g. "unknown: blob type invalid")
 # - Per-image fault tolerance + Markdown job summary
 # ==============================================================================
 
@@ -18,6 +21,7 @@ BEFORE_SHA="${BEFORE_SHA:-}"
 AFTER_SHA="${AFTER_SHA:-HEAD}"
 TARGET_IMAGES="${TARGET_IMAGES:-}"
 DRY_RUN="${DRY_RUN:-false}"
+STATE_FILE="${STATE_FILE:-${RUNNER_TEMP:-/tmp}/docker-sync-cache/sync-state.json}"
 
 ALIYUN_REGISTRY="${ALIYUN_REGISTRY:-}"
 ALIYUN_NAME_SPACE="${ALIYUN_NAME_SPACE:-}"
@@ -36,6 +40,11 @@ if [[ "$DRY_RUN" != "true" ]]; then
 else
   ALIYUN_REGISTRY="${ALIYUN_REGISTRY:-registry.example.com}"
   ALIYUN_NAME_SPACE="${ALIYUN_NAME_SPACE:-demo-ns}"
+fi
+
+mkdir -p "$(dirname "$STATE_FILE")"
+if [[ ! -s "$STATE_FILE" ]]; then
+  printf '{}\n' > "$STATE_FILE"
 fi
 
 # Strip CR and leading/trailing whitespace
@@ -153,6 +162,106 @@ build_platform_opts() {
   [[ -n "${os:-}" ]] && SKOPEO_GLOBAL_OPTS+=(--override-os "$os")
   [[ -n "${arch:-}" ]] && SKOPEO_GLOBAL_OPTS+=(--override-arch "$arch")
   [[ -n "${variant:-}" ]] && SKOPEO_GLOBAL_OPTS+=(--override-variant "$variant")
+}
+
+# State cache helpers (maps "<dest_image>" -> "<upstream_head_digest>")
+state_get() {
+  local key="$1"
+  python3 - "$STATE_FILE" "$key" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    val = data.get(sys.argv[2], "")
+    if isinstance(val, str):
+        print(val, end="")
+except Exception:
+    pass
+PY
+}
+
+state_set() {
+  local key="$1"
+  local val="$2"
+  [[ -z "$val" ]] && return 0
+  python3 - "$STATE_FILE" "$key" "$val" <<'PY'
+import json, os, sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+data[key] = val
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, sort_keys=True)
+os.replace(tmp, path)
+PY
+}
+
+# Zero-quota HEAD digest query for Docker Hub (HEAD does NOT consume pull quota)
+dockerhub_head_digest() {
+  local ref="$1"
+  python3 - "$ref" <<'PY'
+import base64, json, os, sys, urllib.request
+
+ref = sys.argv[1]
+if "@" in ref:
+    sys.exit(0)
+
+parts = ref.split("/")
+if len(parts) == 1:
+    repo_tag = "library/" + parts[0]
+elif "." in parts[0] or ":" in parts[0] or parts[0] == "localhost":
+    if parts[0] in ("docker.io", "registry-1.docker.io", "index.docker.io"):
+        rest = parts[1:]
+        repo_tag = ("library/" + rest[0]) if len(rest) == 1 else "/".join(rest)
+    else:
+        sys.exit(0)
+else:
+    repo_tag = "/".join(parts)
+
+if ":" in repo_tag.rsplit("/", 1)[-1]:
+    repo, tag = repo_tag.rsplit(":", 1)
+else:
+    repo, tag = repo_tag, "latest"
+
+tok_headers = {}
+user = os.environ.get("DOCKERHUB_USERNAME", "")
+pwd = os.environ.get("DOCKERHUB_TOKEN", "")
+if user and pwd:
+    basic = base64.b64encode(f"{user}:{pwd}".encode()).decode()
+    tok_headers["Authorization"] = f"Basic {basic}"
+
+try:
+    tok_url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+    req_tok = urllib.request.Request(tok_url, headers=tok_headers)
+    with urllib.request.urlopen(req_tok, timeout=15) as r:
+        token = json.loads(r.read().decode())["token"]
+
+    req_head = urllib.request.Request(
+        f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}",
+        method="HEAD",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": ", ".join([
+                "application/vnd.oci.image.index.v1+json",
+                "application/vnd.docker.distribution.manifest.list.v2+json",
+                "application/vnd.docker.distribution.manifest.v2+json",
+                "application/vnd.oci.image.manifest.v1+json",
+            ]),
+        },
+    )
+    with urllib.request.urlopen(req_head, timeout=15) as r:
+        digest = r.headers.get("Docker-Content-Digest", "")
+        if digest:
+            print(digest, end="")
+except Exception:
+    pass
+PY
 }
 
 # Step 1: Scan FULL images.txt (+ target_images if any) to detect cross-namespace duplicates
@@ -330,12 +439,25 @@ if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
     echo "::warning::Optional Docker Hub login failed; continuing with anonymous access."
 fi
 
+DOCKER_LOGGED_IN="false"
+ensure_docker_login() {
+  if [[ "$DOCKER_LOGGED_IN" == "true" ]]; then
+    return 0
+  fi
+  echo "  Initializing Docker fallback login to Aliyun ACR..."
+  docker login --username "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY" <<< "$ALIYUN_REGISTRY_PASSWORD" || return 1
+  if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+    docker login --username "$DOCKERHUB_USERNAME" --password-stdin <<< "$DOCKERHUB_TOKEN" || true
+  fi
+  DOCKER_LOGGED_IN="true"
+}
+
 # Inspect helper returning "Digest|Created|layer1,layer2,..."
 inspect_fingerprint() {
   local ref="$1"
   skopeo "${SKOPEO_GLOBAL_OPTS[@]}" inspect \
     --authfile "$AUTH_FILE" \
-    --retry-times 3 \
+    --retry-times 2 \
     --format '{{.Digest}}|{{.Created}}|{{range .Layers}}{{.}},{{end}}' \
     "docker://${ref}" 2>/dev/null
 }
@@ -350,38 +472,60 @@ dest_exists() {
     "docker://${ref}" >/dev/null 2>&1
 }
 
+# Copy with skopeo first; on Aliyun ACR blob/manifest rejection, fall back to docker pull/push
 copy_image() {
   local src="$1"
   local dst="$2"
+  local platform="$3"
   local err_log
   err_log="$(mktemp)"
 
   if skopeo "${SKOPEO_GLOBAL_OPTS[@]}" copy \
       --authfile "$AUTH_FILE" \
-      --retry-times 3 \
+      --retry-times 2 \
       "docker://${src}" "docker://${dst}" 2>"$err_log"; then
     rm -f "$err_log"
     return 0
   fi
 
-  echo "  Default copy failed, retrying with Docker v2s2 manifest format..."
-  cat "$err_log"
-  if skopeo "${SKOPEO_GLOBAL_OPTS[@]}" copy \
-      --authfile "$AUTH_FILE" \
-      --retry-times 3 \
-      --format v2s2 \
-      "docker://${src}" "docker://${dst}" 2>"$err_log"; then
-    rm -f "$err_log"
-    return 0
-  fi
-
-  cat "$err_log"
+  local err_text
+  err_text="$(cat "$err_log")"
   rm -f "$err_log"
+  echo "$err_text"
+
+  # Do NOT waste pull quota retrying immediately if Docker Hub rate-limited us
+  if grep -qi "toomanyrequests" <<< "$err_text"; then
+    echo "::warning::Hit Docker Hub unauthenticated pull rate limit for ${src}; consider adding DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets."
+    return 1
+  fi
+
+  # Fallback to standard Docker daemon pull/tag/push (handles Aliyun ACR "blob type invalid" chunked rejections)
+  echo "  skopeo copy rejected by registry; falling back to docker pull/tag/push..."
+  if ! ensure_docker_login; then
+    return 1
+  fi
+
+  local -a pull_args=()
+  if [[ -n "$platform" ]]; then
+    pull_args=(--platform "$platform")
+  else
+    pull_args=(--platform "linux/amd64")
+  fi
+
+  if docker pull "${pull_args[@]}" "$src" \
+    && docker tag "$src" "$dst" \
+    && docker push "$dst"; then
+    docker rmi "$dst" "$src" >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  docker rmi "$dst" "$src" >/dev/null 2>&1 || true
   return 1
 }
 
 COPIED_COUNT=0
 SKIPPED_PINNED_COUNT=0
+SKIPPED_CACHED_COUNT=0
 SKIPPED_UNCHANGED_COUNT=0
 FAILED_COUNT=0
 
@@ -405,6 +549,7 @@ for line in "${target_lines[@]}"; do
   echo ""
   echo "[$idx/$total] ${PARSED_SRC_IMAGE} -> ${dest_image} (pinned=${pinned}, platform=${PARSED_PLATFORM:-linux/amd64})"
 
+  src_head_digest=""
   if [[ "$SYNC_MODE" != "force" ]]; then
     if [[ "$pinned" == "true" ]]; then
       if dest_exists "$dest_image"; then
@@ -414,21 +559,46 @@ for line in "${target_lines[@]}"; do
       fi
       echo "  -> Pinned tag not yet in Aliyun ACR; copying..."
     else
+      # 1) Zero-quota Docker Hub HEAD digest + cached state check
+      src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
+      cached_head_digest="$(state_get "$dest_image" || true)"
+
+      if [[ -n "$src_head_digest" && -n "$cached_head_digest" && "$src_head_digest" == "$cached_head_digest" ]]; then
+        if dest_exists "$dest_image"; then
+          echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; 0 pull quota used)"
+          SKIPPED_CACHED_COUNT=$((SKIPPED_CACHED_COUNT + 1))
+          continue
+        fi
+      fi
+
+      # 2) Inspect Aliyun ACR destination
       dst_fp="$(inspect_fingerprint "$dest_image" || true)"
       if [[ -n "$dst_fp" ]]; then
+        IFS='|' read -r dst_digest dst_created dst_layers <<< "$dst_fp"
+
+        # Fast-path: single-arch image where upstream HEAD digest directly equals ACR digest
+        if [[ -n "$src_head_digest" && "$src_head_digest" == "$dst_digest" ]]; then
+          echo "  -> SKIP (upstream HEAD digest matches ACR digest: ${dst_digest}; 0 pull quota used)"
+          state_set "$dest_image" "$src_head_digest"
+          SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
+          continue
+        fi
+
+        # Cold-cache fallback: inspect upstream manifest via skopeo
         src_fp="$(inspect_fingerprint "$PARSED_SRC_IMAGE" || true)"
         if [[ -z "$src_fp" ]]; then
           echo "::warning::Failed to inspect upstream image ${PARSED_SRC_IMAGE}; will attempt direct copy."
         else
           IFS='|' read -r src_digest src_created src_layers <<< "$src_fp"
-          IFS='|' read -r dst_digest dst_created dst_layers <<< "$dst_fp"
           if [[ -n "$src_digest" && "$src_digest" == "$dst_digest" ]]; then
             echo "  -> SKIP (digest unchanged: ${src_digest})"
+            state_set "$dest_image" "$src_head_digest"
             SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
             continue
           fi
           if [[ -n "$src_layers" && "$src_layers" == "$dst_layers" && -n "$src_created" && "$src_created" == "$dst_created" ]]; then
             echo "  -> SKIP (layers & created timestamp unchanged)"
+            state_set "$dest_image" "$src_head_digest"
             SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
             continue
           fi
@@ -439,11 +609,16 @@ for line in "${target_lines[@]}"; do
       fi
     fi
   else
+    src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
     echo "  -> Force mode; copying..."
   fi
 
-  if copy_image "$PARSED_SRC_IMAGE" "$dest_image"; then
+  if copy_image "$PARSED_SRC_IMAGE" "$dest_image" "$PARSED_PLATFORM"; then
     echo "  -> COPIED OK"
+    if [[ -z "$src_head_digest" && "$pinned" != "true" ]]; then
+      src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
+    fi
+    state_set "$dest_image" "$src_head_digest"
     COPIED_COUNT=$((COPIED_COUNT + 1))
     COPIED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image}")
   else
@@ -456,10 +631,11 @@ done
 echo ""
 echo "=============================================================================="
 echo "Sync completed:"
-echo "  Copied:            ${COPIED_COUNT}"
-echo "  Skipped (pinned):  ${SKIPPED_PINNED_COUNT}"
-echo "  Skipped (same):    ${SKIPPED_UNCHANGED_COUNT}"
-echo "  Failed:            ${FAILED_COUNT}"
+echo "  Copied:                  ${COPIED_COUNT}"
+echo "  Skipped (pinned):        ${SKIPPED_PINNED_COUNT}"
+echo "  Skipped (HEAD cached):   ${SKIPPED_CACHED_COUNT}"
+echo "  Skipped (same digest):   ${SKIPPED_UNCHANGED_COUNT}"
+echo "  Failed:                  ${FAILED_COUNT}"
 echo "=============================================================================="
 
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -473,6 +649,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo "|---|---:|"
     echo "| Copied | ${COPIED_COUNT} |"
     echo "| Skipped (pinned already in ACR) | ${SKIPPED_PINNED_COUNT} |"
+    echo "| Skipped (zero-quota HEAD cache hit) | ${SKIPPED_CACHED_COUNT} |"
     echo "| Skipped (digest/layers unchanged) | ${SKIPPED_UNCHANGED_COUNT} |"
     echo "| Failed | ${FAILED_COUNT} |"
 

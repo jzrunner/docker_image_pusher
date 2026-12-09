@@ -58,6 +58,14 @@ jobs:
           fi
           skopeo --version
 
+      - name: Restore upstream digest cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/docker-sync-cache
+          key: docker-sync-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            docker-sync-state-
+
       - name: Sync images to Aliyun ACR
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -65,7 +73,15 @@ jobs:
           AFTER_SHA: ${{ github.sha }}
           SYNC_MODE: ${{ inputs.mode || 'incremental' }}
           TARGET_IMAGES: ${{ inputs.target_images || '' }}
+          STATE_FILE: ${{ runner.temp }}/docker-sync-cache/sync-state.json
         run: bash .github/scripts/sync_images.sh
+
+      - name: Save upstream digest cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/docker-sync-cache
+          key: docker-sync-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Keep scheduled workflow active (reset 60-day inactivity timer)
         if: always() && github.event_name == 'schedule'
