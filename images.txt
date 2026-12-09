@@ -1,3 +1,5 @@
+searxng/searxng:latest
+unclecode/crawl4ai:latest
 amilys/embyserver:latest
 emby/embyserver:latest
 guovern/iptv-api
