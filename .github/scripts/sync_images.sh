@@ -22,6 +22,11 @@ AFTER_SHA="${AFTER_SHA:-HEAD}"
 TARGET_IMAGES="${TARGET_IMAGES:-}"
 DRY_RUN="${DRY_RUN:-false}"
 STATE_FILE="${STATE_FILE:-${RUNNER_TEMP:-/tmp}/docker-sync-cache/sync-state.json}"
+SKOPEO_INSPECT_TIMEOUT="${SKOPEO_INSPECT_TIMEOUT:-60}"
+SKOPEO_COPY_TIMEOUT="${SKOPEO_COPY_TIMEOUT:-480}"
+SKOPEO_COPY_ATTEMPTS="${SKOPEO_COPY_ATTEMPTS:-2}"
+DOCKER_FALLBACK_TIMEOUT="${DOCKER_FALLBACK_TIMEOUT:-600}"
+VERIFY_CACHED_DEST="${VERIFY_CACHED_DEST:-auto}" # auto | true | false
 
 ALIYUN_REGISTRY="${ALIYUN_REGISTRY:-}"
 ALIYUN_NAME_SPACE="${ALIYUN_NAME_SPACE:-}"
@@ -452,10 +457,27 @@ ensure_docker_login() {
   DOCKER_LOGGED_IN="true"
 }
 
+# Decide whether to verify Aliyun ACR existence on HEAD-digest cache hits.
+# In "auto" mode, skip redundant cross-border checks Mon-Sat on daily schedule
+# runs and run a full ACR integrity verification every Sunday UTC (or on push/dispatch).
+should_verify_cached_dest() {
+  case "$VERIFY_CACHED_DEST" in
+    true|TRUE|1) return 0 ;;
+    false|FALSE|0) return 1 ;;
+    *)
+      if [[ "$EVENT_NAME" == "schedule" && "$(date -u +%u)" != "7" ]]; then
+        return 1
+      fi
+      return 0
+      ;;
+  esac
+}
+
 # Inspect helper returning "Digest|Created|layer1,layer2,..."
 inspect_fingerprint() {
   local ref="$1"
-  skopeo "${SKOPEO_GLOBAL_OPTS[@]}" inspect \
+  timeout --kill-after=15s "$SKOPEO_INSPECT_TIMEOUT" \
+    skopeo --command-timeout "${SKOPEO_INSPECT_TIMEOUT}s" "${SKOPEO_GLOBAL_OPTS[@]}" inspect \
     --authfile "$AUTH_FILE" \
     --retry-times 2 \
     --format '{{.Digest}}|{{.Created}}|{{range .Layers}}{{.}},{{end}}' \
@@ -465,42 +487,63 @@ inspect_fingerprint() {
 # Quick existence check on destination registry
 dest_exists() {
   local ref="$1"
-  skopeo "${SKOPEO_GLOBAL_OPTS[@]}" inspect \
+  timeout --kill-after=15s "$SKOPEO_INSPECT_TIMEOUT" \
+    skopeo --command-timeout "${SKOPEO_INSPECT_TIMEOUT}s" "${SKOPEO_GLOBAL_OPTS[@]}" inspect \
     --authfile "$AUTH_FILE" \
     --raw \
     --retry-times 2 \
     "docker://${ref}" >/dev/null 2>&1
 }
 
-# Copy with skopeo first; on Aliyun ACR blob/manifest rejection, fall back to docker pull/push
+# Copy with skopeo first (with per-attempt hard timeout to prevent stalled TCP
+# uploads from blocking the whole 60m job); on Aliyun ACR blob/manifest rejection
+# or repeated skopeo timeouts, fall back to timeout-bounded docker pull/push.
 copy_image() {
   local src="$1"
   local dst="$2"
   local platform="$3"
-  local err_log
-  err_log="$(mktemp)"
+  local attempt err_log err_text rc
 
-  if skopeo "${SKOPEO_GLOBAL_OPTS[@]}" copy \
+  for ((attempt = 1; attempt <= SKOPEO_COPY_ATTEMPTS; attempt++)); do
+    err_log="$(mktemp)"
+    timeout --kill-after=30s "$SKOPEO_COPY_TIMEOUT" \
+      skopeo --command-timeout "${SKOPEO_COPY_TIMEOUT}s" "${SKOPEO_GLOBAL_OPTS[@]}" copy \
       --authfile "$AUTH_FILE" \
       --retry-times 2 \
-      "docker://${src}" "docker://${dst}" 2>"$err_log"; then
+      "docker://${src}" "docker://${dst}" 2>"$err_log"
+    rc=$?
+
+    if [[ "$rc" -eq 0 ]]; then
+      rm -f "$err_log"
+      return 0
+    fi
+
+    err_text="$(cat "$err_log")"
     rm -f "$err_log"
-    return 0
-  fi
+    [[ -n "$err_text" ]] && echo "$err_text"
 
-  local err_text
-  err_text="$(cat "$err_log")"
-  rm -f "$err_log"
-  echo "$err_text"
+    # Do NOT waste pull quota retrying immediately if Docker Hub rate-limited us
+    if grep -qi "toomanyrequests" <<< "$err_text"; then
+      echo "::warning::Hit Docker Hub unauthenticated pull rate limit for ${src}; consider adding DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets."
+      return 1
+    fi
 
-  # Do NOT waste pull quota retrying immediately if Docker Hub rate-limited us
-  if grep -qi "toomanyrequests" <<< "$err_text"; then
-    echo "::warning::Hit Docker Hub unauthenticated pull rate limit for ${src}; consider adding DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets."
-    return 1
-  fi
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]] || grep -qiE "context deadline exceeded|i/o timeout|connection reset|unexpected EOF|TLS handshake timeout" <<< "$err_text"; then
+      echo "::warning::skopeo copy attempt ${attempt}/${SKOPEO_COPY_ATTEMPTS} timed out or hit transient network error (rc=${rc}, limit=${SKOPEO_COPY_TIMEOUT}s) for ${src}"
+      if [[ "$attempt" -lt "$SKOPEO_COPY_ATTEMPTS" ]]; then
+        echo "  Re-establishing fresh connection in 5s..."
+        sleep 5
+        continue
+      fi
+      break
+    fi
+
+    # Non-network registry rejection (e.g. Aliyun ACR "blob type invalid"): go straight to docker fallback
+    break
+  done
 
   # Fallback to standard Docker daemon pull/tag/push (handles Aliyun ACR "blob type invalid" chunked rejections)
-  echo "  skopeo copy rejected by registry; falling back to docker pull/tag/push..."
+  echo "  Falling back to docker pull/tag/push (timeout=${DOCKER_FALLBACK_TIMEOUT}s per phase)..."
   if ! ensure_docker_login; then
     return 1
   fi
@@ -512,9 +555,9 @@ copy_image() {
     pull_args=(--platform "linux/amd64")
   fi
 
-  if docker pull "${pull_args[@]}" "$src" \
+  if timeout --kill-after=30s "$DOCKER_FALLBACK_TIMEOUT" docker pull "${pull_args[@]}" "$src" \
     && docker tag "$src" "$dst" \
-    && docker push "$dst"; then
+    && timeout --kill-after=30s "$DOCKER_FALLBACK_TIMEOUT" docker push "$dst"; then
     docker rmi "$dst" "$src" >/dev/null 2>&1 || true
     return 0
   fi
@@ -564,8 +607,13 @@ for line in "${target_lines[@]}"; do
       cached_head_digest="$(state_get "$dest_image" || true)"
 
       if [[ -n "$src_head_digest" && -n "$cached_head_digest" && "$src_head_digest" == "$cached_head_digest" ]]; then
+        if ! should_verify_cached_dest; then
+          echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; fast-path)"
+          SKIPPED_CACHED_COUNT=$((SKIPPED_CACHED_COUNT + 1))
+          continue
+        fi
         if dest_exists "$dest_image"; then
-          echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; 0 pull quota used)"
+          echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; ACR verified)"
           SKIPPED_CACHED_COUNT=$((SKIPPED_CACHED_COUNT + 1))
           continue
         fi
@@ -613,18 +661,21 @@ for line in "${target_lines[@]}"; do
     echo "  -> Force mode; copying..."
   fi
 
+  img_start_ts="$(date +%s)"
   if copy_image "$PARSED_SRC_IMAGE" "$dest_image" "$PARSED_PLATFORM"; then
-    echo "  -> COPIED OK"
+    img_elapsed="$(( $(date +%s) - img_start_ts ))"
+    echo "  -> COPIED OK (${img_elapsed}s)"
     if [[ -z "$src_head_digest" && "$pinned" != "true" ]]; then
       src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
     fi
     state_set "$dest_image" "$src_head_digest"
     COPIED_COUNT=$((COPIED_COUNT + 1))
-    COPIED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image}")
+    COPIED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)")
   else
-    echo "::error::Failed to sync ${PARSED_SRC_IMAGE} -> ${dest_image}"
+    img_elapsed="$(( $(date +%s) - img_start_ts ))"
+    echo "::error::Failed to sync ${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)"
     FAILED_COUNT=$((FAILED_COUNT + 1))
-    FAILED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image}")
+    FAILED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)")
   fi
 done
 

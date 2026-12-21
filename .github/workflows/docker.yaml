@@ -14,6 +14,14 @@ on:
         description: 'Optional: comma or newline separated image line(s) to sync directly'
         type: string
         default: ''
+      verify_dest:
+        description: 'Verify ACR existence on HEAD-digest cache hits (auto = weekly Sunday on schedule)'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - 'true'
+          - 'false'
   push:
     branches: [ main ]
     paths:
@@ -73,6 +81,11 @@ jobs:
           AFTER_SHA: ${{ github.sha }}
           SYNC_MODE: ${{ inputs.mode || 'incremental' }}
           TARGET_IMAGES: ${{ inputs.target_images || '' }}
+          VERIFY_CACHED_DEST: ${{ inputs.verify_dest || 'auto' }}
+          SKOPEO_INSPECT_TIMEOUT: '60'
+          SKOPEO_COPY_TIMEOUT: '480'
+          SKOPEO_COPY_ATTEMPTS: '2'
+          DOCKER_FALLBACK_TIMEOUT: '600'
           STATE_FILE: ${{ runner.temp }}/docker-sync-cache/sync-state.json
         run: bash .github/scripts/sync_images.sh
 
