@@ -51,7 +51,7 @@ jobs:
   build:
     name: Sync Images
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -83,9 +83,9 @@ jobs:
           TARGET_IMAGES: ${{ inputs.target_images || '' }}
           VERIFY_CACHED_DEST: ${{ inputs.verify_dest || 'auto' }}
           SKOPEO_INSPECT_TIMEOUT: '60'
-          SKOPEO_COPY_TIMEOUT: '480'
+          SKOPEO_COPY_TIMEOUT: '180'
           SKOPEO_COPY_ATTEMPTS: '2'
-          DOCKER_FALLBACK_TIMEOUT: '600'
+          DOCKER_FALLBACK_TIMEOUT: '240'
           STATE_FILE: ${{ runner.temp }}/docker-sync-cache/sync-state.json
         run: bash .github/scripts/sync_images.sh
 
