@@ -559,7 +559,29 @@ copy_image() {
       break
     fi
 
-    # Non-network registry rejection (e.g. Aliyun ACR "blob type invalid"): go straight to docker fallback
+    # Non-network registry rejection (e.g. Aliyun ACR rejecting OCI zstd layers with "blob type invalid"):
+    # first try streaming v2s2 + gzip re-compression via skopeo before falling back to docker pull/push.
+    if grep -qiE "blob type invalid|manifest invalid|unsupported.*media|zstd" <<< "$err_text"; then
+      echo "  Retrying skopeo copy with v2s2 + gzip compression for Aliyun ACR compatibility..."
+      err_log="$(mktemp)"
+      timeout --kill-after=30s "$SKOPEO_COPY_TIMEOUT" \
+        skopeo --command-timeout "${SKOPEO_COPY_TIMEOUT}s" "${SKOPEO_GLOBAL_OPTS[@]}" copy \
+        --authfile "$AUTH_FILE" \
+        --format v2s2 \
+        --dest-compress-format gzip \
+        --retry-times 2 \
+        "docker://${src}" "docker://${dst}" 2>"$err_log"
+      rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        rm -f "$err_log"
+        return 0
+      fi
+      err_text="$(cat "$err_log")"
+      rm -f "$err_log"
+      [[ -n "$err_text" ]] && echo "$err_text"
+    fi
+
+    # Otherwise go straight to docker fallback
     break
   done
 
