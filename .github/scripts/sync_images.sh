@@ -27,6 +27,11 @@ SKOPEO_COPY_TIMEOUT="${SKOPEO_COPY_TIMEOUT:-480}"
 SKOPEO_COPY_ATTEMPTS="${SKOPEO_COPY_ATTEMPTS:-2}"
 DOCKER_FALLBACK_TIMEOUT="${DOCKER_FALLBACK_TIMEOUT:-600}"
 VERIFY_CACHED_DEST="${VERIFY_CACHED_DEST:-auto}" # auto | true | false
+SYNC_WORKERS="${SYNC_WORKERS:-1}"
+
+if ! [[ "$SYNC_WORKERS" =~ ^[0-9]+$ ]] || [[ "$SYNC_WORKERS" -lt 1 ]]; then
+  SYNC_WORKERS=1
+fi
 
 ALIYUN_REGISTRY="${ALIYUN_REGISTRY:-}"
 ALIYUN_NAME_SPACE="${ALIYUN_NAME_SPACE:-}"
@@ -47,10 +52,14 @@ else
   ALIYUN_NAME_SPACE="${ALIYUN_NAME_SPACE:-demo-ns}"
 fi
 
-mkdir -p "$(dirname "$STATE_FILE")"
+if ! mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || [[ ! -w "$(dirname "$STATE_FILE")" ]]; then
+  STATE_FILE="${RUNNER_TEMP:-/tmp}/docker-sync-cache/sync-state.json"
+  mkdir -p "$(dirname "$STATE_FILE")"
+fi
 if [[ ! -s "$STATE_FILE" ]]; then
   printf '{}\n' > "$STATE_FILE"
 fi
+STATE_LOCK="${STATE_FILE}.lock"
 
 # Strip CR and leading/trailing whitespace
 trim_line() {
@@ -189,7 +198,9 @@ state_set() {
   local key="$1"
   local val="$2"
   [[ -z "$val" ]] && return 0
-  python3 - "$STATE_FILE" "$key" "$val" <<'PY'
+  (
+    flock -x 9
+    python3 - "$STATE_FILE" "$key" "$val" <<'PY'
 import json, os, sys
 path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
@@ -205,6 +216,7 @@ with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, sort_keys=True)
 os.replace(tmp, path)
 PY
+  ) 9>"$STATE_LOCK"
 }
 
 # Zero-quota HEAD digest query for Docker Hub (HEAD does NOT consume pull quota)
@@ -424,9 +436,13 @@ fi
 
 # Step 3: Authenticate skopeo via temporary authfile
 AUTH_FILE="$(mktemp)"
+WORK_DIR="$(mktemp -d)"
+DOCKER_LOGIN_LOCK="${WORK_DIR}/docker-login.lock"
+DOCKER_LOGIN_STAMP="${WORK_DIR}/docker-logged-in"
+STDOUT_LOCK="${WORK_DIR}/stdout.lock"
 chmod 600 "$AUTH_FILE"
 printf '{}\n' > "$AUTH_FILE"
-trap 'rm -f "$AUTH_FILE"' EXIT
+trap 'rm -rf "$AUTH_FILE" "$WORK_DIR"' EXIT
 
 echo "Logging in to Aliyun ACR (${ALIYUN_REGISTRY})..."
 if ! skopeo login --authfile "$AUTH_FILE" \
@@ -444,17 +460,22 @@ if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
     echo "::warning::Optional Docker Hub login failed; continuing with anonymous access."
 fi
 
-DOCKER_LOGGED_IN="false"
 ensure_docker_login() {
-  if [[ "$DOCKER_LOGGED_IN" == "true" ]]; then
+  if [[ -f "$DOCKER_LOGIN_STAMP" ]]; then
     return 0
   fi
-  echo "  Initializing Docker fallback login to Aliyun ACR..."
-  docker login --username "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY" <<< "$ALIYUN_REGISTRY_PASSWORD" || return 1
-  if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
-    docker login --username "$DOCKERHUB_USERNAME" --password-stdin <<< "$DOCKERHUB_TOKEN" || true
-  fi
-  DOCKER_LOGGED_IN="true"
+  (
+    flock -x 9
+    if [[ -f "$DOCKER_LOGIN_STAMP" ]]; then
+      exit 0
+    fi
+    echo "  Initializing Docker fallback login to Aliyun ACR..."
+    docker login --username "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY" <<< "$ALIYUN_REGISTRY_PASSWORD" || exit 1
+    if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+      docker login --username "$DOCKERHUB_USERNAME" --password-stdin <<< "$DOCKERHUB_TOKEN" || true
+    fi
+    touch "$DOCKER_LOGIN_STAMP"
+  ) 9>"$DOCKER_LOGIN_LOCK"
 }
 
 # Decide whether to verify Aliyun ACR existence on HEAD-digest cache hits.
@@ -575,108 +596,174 @@ FAILED_COUNT=0
 declare -a COPIED_LIST=()
 declare -a FAILED_LIST=()
 
-idx=0
 total="${#target_lines[@]}"
 
-for line in "${target_lines[@]}"; do
-  idx=$((idx + 1))
-  parse_image_line "$line"
-  dest_image="$(compute_dest_image)"
-  build_platform_opts "$PARSED_PLATFORM"
+process_one_image() {
+  local idx="$1"
+  local line="$2"
+  local log_file="${WORK_DIR}/log_${idx}.txt"
+  local res_file="${WORK_DIR}/res_${idx}.tsv"
 
-  pinned="false"
-  if is_pinned_tag "$PARSED_TAG" "$PARSED_HAS_DIGEST"; then
-    pinned="true"
-  fi
+  {
+    parse_image_line "$line"
+    local dest_image
+    dest_image="$(compute_dest_image)"
+    build_platform_opts "$PARSED_PLATFORM"
 
-  echo ""
-  echo "[$idx/$total] ${PARSED_SRC_IMAGE} -> ${dest_image} (pinned=${pinned}, platform=${PARSED_PLATFORM:-linux/amd64})"
+    local pinned="false"
+    if is_pinned_tag "$PARSED_TAG" "$PARSED_HAS_DIGEST"; then
+      pinned="true"
+    fi
 
-  src_head_digest=""
-  if [[ "$SYNC_MODE" != "force" ]]; then
-    if [[ "$pinned" == "true" ]]; then
-      if dest_exists "$dest_image"; then
-        echo "  -> SKIP (pinned tag already exists in Aliyun ACR; 0 upstream requests)"
-        SKIPPED_PINNED_COUNT=$((SKIPPED_PINNED_COUNT + 1))
-        continue
-      fi
-      echo "  -> Pinned tag not yet in Aliyun ACR; copying..."
-    else
-      # 1) Zero-quota Docker Hub HEAD digest + cached state check
-      src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
-      cached_head_digest="$(state_get "$dest_image" || true)"
+    echo ""
+    echo "[$idx/$total] ${PARSED_SRC_IMAGE} -> ${dest_image} (pinned=${pinned}, platform=${PARSED_PLATFORM:-linux/amd64})"
 
-      if [[ -n "$src_head_digest" && -n "$cached_head_digest" && "$src_head_digest" == "$cached_head_digest" ]]; then
-        if ! should_verify_cached_dest; then
-          echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; fast-path)"
-          SKIPPED_CACHED_COUNT=$((SKIPPED_CACHED_COUNT + 1))
-          continue
-        fi
+    local src_head_digest=""
+    if [[ "$SYNC_MODE" != "force" ]]; then
+      if [[ "$pinned" == "true" ]]; then
         if dest_exists "$dest_image"; then
-          echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; ACR verified)"
-          SKIPPED_CACHED_COUNT=$((SKIPPED_CACHED_COUNT + 1))
-          continue
+          echo "  -> SKIP (pinned tag already exists in Aliyun ACR; 0 upstream requests)"
+          printf 'SKIPPED_PINNED\t%s\t%s\t0\n' "$PARSED_SRC_IMAGE" "$dest_image" > "$res_file"
+          return 0
         fi
-      fi
-
-      # 2) Inspect Aliyun ACR destination
-      dst_fp="$(inspect_fingerprint "$dest_image" || true)"
-      if [[ -n "$dst_fp" ]]; then
-        IFS='|' read -r dst_digest dst_created dst_layers <<< "$dst_fp"
-
-        # Fast-path: single-arch image where upstream HEAD digest directly equals ACR digest
-        if [[ -n "$src_head_digest" && "$src_head_digest" == "$dst_digest" ]]; then
-          echo "  -> SKIP (upstream HEAD digest matches ACR digest: ${dst_digest}; 0 pull quota used)"
-          state_set "$dest_image" "$src_head_digest"
-          SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
-          continue
-        fi
-
-        # Cold-cache fallback: inspect upstream manifest via skopeo
-        src_fp="$(inspect_fingerprint "$PARSED_SRC_IMAGE" || true)"
-        if [[ -z "$src_fp" ]]; then
-          echo "::warning::Failed to inspect upstream image ${PARSED_SRC_IMAGE}; will attempt direct copy."
-        else
-          IFS='|' read -r src_digest src_created src_layers <<< "$src_fp"
-          if [[ -n "$src_digest" && "$src_digest" == "$dst_digest" ]]; then
-            echo "  -> SKIP (digest unchanged: ${src_digest})"
-            state_set "$dest_image" "$src_head_digest"
-            SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
-            continue
-          fi
-          if [[ -n "$src_layers" && "$src_layers" == "$dst_layers" && -n "$src_created" && "$src_created" == "$dst_created" ]]; then
-            echo "  -> SKIP (layers & created timestamp unchanged)"
-            state_set "$dest_image" "$src_head_digest"
-            SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
-            continue
-          fi
-          echo "  -> Upstream updated (src=${src_digest}, dst=${dst_digest}); copying..."
-        fi
+        echo "  -> Pinned tag not yet in Aliyun ACR; copying..."
       else
-        echo "  -> Not found in Aliyun ACR; copying..."
-      fi
-    fi
-  else
-    src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
-    echo "  -> Force mode; copying..."
-  fi
+        # 1) Zero-quota Docker Hub HEAD digest + cached state check
+        src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
+        local cached_head_digest
+        cached_head_digest="$(state_get "$dest_image" || true)"
 
-  img_start_ts="$(date +%s)"
-  if copy_image "$PARSED_SRC_IMAGE" "$dest_image" "$PARSED_PLATFORM"; then
-    img_elapsed="$(( $(date +%s) - img_start_ts ))"
-    echo "  -> COPIED OK (${img_elapsed}s)"
-    if [[ -z "$src_head_digest" && "$pinned" != "true" ]]; then
+        if [[ -n "$src_head_digest" && -n "$cached_head_digest" && "$src_head_digest" == "$cached_head_digest" ]]; then
+          if ! should_verify_cached_dest; then
+            echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; fast-path)"
+            printf 'SKIPPED_CACHED\t%s\t%s\t0\n' "$PARSED_SRC_IMAGE" "$dest_image" > "$res_file"
+            return 0
+          fi
+          if dest_exists "$dest_image"; then
+            echo "  -> SKIP (upstream HEAD digest unchanged in cache: ${src_head_digest}; ACR verified)"
+            printf 'SKIPPED_CACHED\t%s\t%s\t0\n' "$PARSED_SRC_IMAGE" "$dest_image" > "$res_file"
+            return 0
+          fi
+        fi
+
+        # 2) Inspect Aliyun ACR destination
+        local dst_fp
+        dst_fp="$(inspect_fingerprint "$dest_image" || true)"
+        if [[ -n "$dst_fp" ]]; then
+          local dst_digest dst_created dst_layers
+          IFS='|' read -r dst_digest dst_created dst_layers <<< "$dst_fp"
+
+          # Fast-path: single-arch image where upstream HEAD digest directly equals ACR digest
+          if [[ -n "$src_head_digest" && "$src_head_digest" == "$dst_digest" ]]; then
+            echo "  -> SKIP (upstream HEAD digest matches ACR digest: ${dst_digest}; 0 pull quota used)"
+            state_set "$dest_image" "$src_head_digest"
+            printf 'SKIPPED_UNCHANGED\t%s\t%s\t0\n' "$PARSED_SRC_IMAGE" "$dest_image" > "$res_file"
+            return 0
+          fi
+
+          # Cold-cache fallback: inspect upstream manifest via skopeo
+          local src_fp
+          src_fp="$(inspect_fingerprint "$PARSED_SRC_IMAGE" || true)"
+          if [[ -z "$src_fp" ]]; then
+            echo "::warning::Failed to inspect upstream image ${PARSED_SRC_IMAGE}; will attempt direct copy."
+          else
+            local src_digest src_created src_layers
+            IFS='|' read -r src_digest src_created src_layers <<< "$src_fp"
+            if [[ -n "$src_digest" && "$src_digest" == "$dst_digest" ]]; then
+              echo "  -> SKIP (digest unchanged: ${src_digest})"
+              state_set "$dest_image" "$src_head_digest"
+              printf 'SKIPPED_UNCHANGED\t%s\t%s\t0\n' "$PARSED_SRC_IMAGE" "$dest_image" > "$res_file"
+              return 0
+            fi
+            if [[ -n "$src_layers" && "$src_layers" == "$dst_layers" && -n "$src_created" && "$src_created" == "$dst_created" ]]; then
+              echo "  -> SKIP (layers & created timestamp unchanged)"
+              state_set "$dest_image" "$src_head_digest"
+              printf 'SKIPPED_UNCHANGED\t%s\t%s\t0\n' "$PARSED_SRC_IMAGE" "$dest_image" > "$res_file"
+              return 0
+            fi
+            echo "  -> Upstream updated (src=${src_digest}, dst=${dst_digest}); copying..."
+          fi
+        else
+          echo "  -> Not found in Aliyun ACR; copying..."
+        fi
+      fi
+    else
       src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
+      echo "  -> Force mode; copying..."
     fi
-    state_set "$dest_image" "$src_head_digest"
-    COPIED_COUNT=$((COPIED_COUNT + 1))
-    COPIED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)")
-  else
-    img_elapsed="$(( $(date +%s) - img_start_ts ))"
-    echo "::error::Failed to sync ${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)"
+
+    local img_start_ts img_elapsed
+    img_start_ts="$(date +%s)"
+    if copy_image "$PARSED_SRC_IMAGE" "$dest_image" "$PARSED_PLATFORM"; then
+      img_elapsed="$(( $(date +%s) - img_start_ts ))"
+      echo "  -> COPIED OK (${img_elapsed}s)"
+      if [[ -z "$src_head_digest" && "$pinned" != "true" ]]; then
+        src_head_digest="$(dockerhub_head_digest "$PARSED_SRC_IMAGE" || true)"
+      fi
+      state_set "$dest_image" "$src_head_digest"
+      printf 'COPIED\t%s\t%s\t%s\n' "$PARSED_SRC_IMAGE" "$dest_image" "$img_elapsed" > "$res_file"
+    else
+      img_elapsed="$(( $(date +%s) - img_start_ts ))"
+      echo "::error::Failed to sync ${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)"
+      printf 'FAILED\t%s\t%s\t%s\n' "$PARSED_SRC_IMAGE" "$dest_image" "$img_elapsed" > "$res_file"
+    fi
+  } > "$log_file" 2>&1
+
+  (
+    flock -x 9
+    cat "$log_file"
+  ) 9>"$STDOUT_LOCK"
+}
+
+if [[ "$SYNC_WORKERS" -gt 1 && "$total" -gt 1 ]]; then
+  echo "Running with ${SYNC_WORKERS} parallel sync worker(s) (state: ${STATE_FILE})..."
+  declare -a worker_pids=()
+  for i in "${!target_lines[@]}"; do
+    idx=$((i + 1))
+    while (( $(jobs -rp | wc -l) >= SYNC_WORKERS )); do
+      wait -n 2>/dev/null || true
+    done
+    ( process_one_image "$idx" "${target_lines[$i]}" ) &
+    worker_pids+=($!)
+  done
+  for pid in "${worker_pids[@]}"; do
+    wait "$pid" || true
+  done
+else
+  echo "Running sequentially (state: ${STATE_FILE})..."
+  for i in "${!target_lines[@]}"; do
+    idx=$((i + 1))
+    process_one_image "$idx" "${target_lines[$i]}"
+  done
+fi
+
+for ((idx = 1; idx <= total; idx++)); do
+  res_file="${WORK_DIR}/res_${idx}.tsv"
+  if [[ ! -f "$res_file" ]]; then
     FAILED_COUNT=$((FAILED_COUNT + 1))
-    FAILED_LIST+=("${PARSED_SRC_IMAGE} -> ${dest_image} (${img_elapsed}s)")
+    FAILED_LIST+=("item #${idx} (missing worker result)")
+    continue
   fi
+  IFS=$'\t' read -r res_status res_src res_dst res_elapsed < "$res_file"
+  case "$res_status" in
+    COPIED)
+      COPIED_COUNT=$((COPIED_COUNT + 1))
+      COPIED_LIST+=("${res_src} -> ${res_dst} (${res_elapsed}s)")
+      ;;
+    SKIPPED_PINNED)
+      SKIPPED_PINNED_COUNT=$((SKIPPED_PINNED_COUNT + 1))
+      ;;
+    SKIPPED_CACHED)
+      SKIPPED_CACHED_COUNT=$((SKIPPED_CACHED_COUNT + 1))
+      ;;
+    SKIPPED_UNCHANGED)
+      SKIPPED_UNCHANGED_COUNT=$((SKIPPED_UNCHANGED_COUNT + 1))
+      ;;
+    *)
+      FAILED_COUNT=$((FAILED_COUNT + 1))
+      FAILED_LIST+=("${res_src} -> ${res_dst} (${res_elapsed}s)")
+      ;;
+  esac
 done
 
 echo ""

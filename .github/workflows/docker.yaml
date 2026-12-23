@@ -50,8 +50,8 @@ env:
 jobs:
   build:
     name: Sync Images
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -67,6 +67,7 @@ jobs:
           skopeo --version
 
       - name: Restore upstream digest cache
+        if: runner.environment != 'self-hosted'
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/docker-sync-cache
@@ -82,15 +83,16 @@ jobs:
           SYNC_MODE: ${{ inputs.mode || 'incremental' }}
           TARGET_IMAGES: ${{ inputs.target_images || '' }}
           VERIFY_CACHED_DEST: ${{ inputs.verify_dest || 'auto' }}
+          SYNC_WORKERS: '3'
           SKOPEO_INSPECT_TIMEOUT: '60'
           SKOPEO_COPY_TIMEOUT: '180'
           SKOPEO_COPY_ATTEMPTS: '2'
           DOCKER_FALLBACK_TIMEOUT: '240'
-          STATE_FILE: ${{ runner.temp }}/docker-sync-cache/sync-state.json
+          STATE_FILE: ${{ runner.environment == 'self-hosted' && '/cache/ci-images/docker-image-pusher/sync-state.json' || format('{0}/docker-sync-cache/sync-state.json', runner.temp) }}
         run: bash .github/scripts/sync_images.sh
 
       - name: Save upstream digest cache
-        if: always()
+        if: always() && runner.environment != 'self-hosted'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/docker-sync-cache
